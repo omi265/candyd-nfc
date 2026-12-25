@@ -5,7 +5,8 @@ import { Zap, Lock, ArrowRight, Loader2, Camera, Heart, MapPin, Calendar, Sparkl
 import { useSearchParams, useRouter } from "next/navigation";
 import { useEffect, useState, Suspense, useCallback, useMemo, useRef } from "react";
 import { getProductWithType } from "@/app/actions/life-charm";
-import { getProductOwnerInfo, completeUserSetup, getPublicCharmShowcase, claimProduct, verifyGuestUploadPassword, getGuestCloudinarySignature, createGuestMemory } from "@/app/actions/nfc";
+import { getProductOwnerInfo, completeUserSetup, getPublicCharmShowcase, claimProduct, verifyGuestUploadPassword, createGuestMemory } from "@/app/actions/nfc";
+import { uploadMedia } from "@/lib/upload-client";
 import CameraCapture from "@/app/components/CameraCapture";
 import { AnimatePresence, motion, useMotionValue, animate, useTransform, MotionValue } from "motion/react";
 import { getOptimizedUrl } from "@/lib/media-helper";
@@ -78,16 +79,26 @@ function PublicGridCard({
       {/* Background */}
       {hasMedia && (firstMedia?.type.includes("image") || firstMedia?.type.includes("video")) ? (
         <div className="absolute inset-0">
-          <Image
-            src={getOptimizedUrl(
-              firstMedia.type.includes("video")
-                ? ((firstMedia as any).posterUrl || (firstMedia.url.includes('.') ? firstMedia.url.replace(/\.[^/.]+$/, ".jpg") : `${firstMedia.url}.jpg`))
-                : firstMedia.url,
-              "image",
-              600
-            )}
-            alt="" fill className="object-cover" priority={index < 4}
-          />
+          {firstMedia.type.includes("video") && !firstMedia.url.includes("cloudinary.com") && !(firstMedia as any).posterUrl ? (
+            <video
+              src={firstMedia.url}
+              className="w-full h-full object-cover"
+              muted
+              playsInline
+              preload="metadata"
+            />
+          ) : (
+            <Image
+              src={getOptimizedUrl(
+                firstMedia.type.includes("video")
+                  ? ((firstMedia as any).posterUrl || (firstMedia.url.includes('.') ? firstMedia.url.replace(/\.[^/.]+$/, ".jpg") : `${firstMedia.url}.jpg`))
+                  : firstMedia.url,
+                "image",
+                600
+              )}
+              alt="" fill className="object-cover" priority={index < 4}
+            />
+          )}
           <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/40 to-transparent" />
         </div>
       ) : (
@@ -354,24 +365,7 @@ function NFCLoginContent() {
       const toastId = toast.loading("Uploading your memory...");
 
       try {
-          const sig = await getGuestCloudinarySignature(token);
-          if (!sig) throw new Error("Could not get upload signature");
-
-          const formData = new FormData();
-          formData.append("file", file);
-          formData.append("api_key", sig.apiKey!);
-          formData.append("timestamp", sig.timestamp.toString());
-          formData.append("signature", sig.signature);
-          formData.append("folder", sig.folder);
-          formData.append("type", sig.type);
-
-          const response = await fetch(`https://api.cloudinary.com/v1_1/${sig.cloudName}/auto/upload`, {
-              method: "POST",
-              body: formData,
-          });
-
-          if (!response.ok) throw new Error("Cloudinary upload failed");
-          const data = await response.json();
+          const data = await uploadMedia(file, { guestToken: token });
 
           const result = await createGuestMemory(token, {
               title: "Guest Upload",
@@ -657,7 +651,7 @@ function NFCLoginContent() {
                                 <Lock className="w-6 h-6 text-[#5B2D7D]" />
                             </div>
                             <h2 className="text-xl font-bold text-[#5B2D7D] mb-2">Upload Protected</h2>
-                            <p className="text-[#5B2D7D]/60 text-sm mb-6 text-center">Please enter the charm password to upload images.</p>
+                            <p className="text-[#5B2D7D]/60 text-sm mb-6 text-center">Please enter the charm password to upload photos or videos.</p>
                             
                             <form onSubmit={handleVerifyUploadPassword} className="w-full space-y-4">
                                 <input 

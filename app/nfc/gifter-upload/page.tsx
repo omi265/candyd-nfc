@@ -1,6 +1,7 @@
 "use client";
 
-import { getGifterProduct, createGifterFullMemory, getGuestCloudinarySignature, getGifterMemories } from "@/app/actions/nfc";
+import { getGifterProduct, createGifterFullMemory, getGifterMemories } from "@/app/actions/nfc";
+import { uploadMedia } from "@/lib/upload-client";
 import { useSearchParams, useRouter } from "next/navigation";
 import { useEffect, useState, useTransition, useRef, Suspense, useMemo } from "react";
 import { motion, AnimatePresence, useMotionValue, animate, useTransform, MotionValue } from "framer-motion";
@@ -98,16 +99,26 @@ function GalleryCard({
       {/* Background */}
       {hasMedia && (firstMedia?.type.includes("image") || firstMedia?.type.includes("video")) ? (
         <div className="absolute inset-0">
-          <Image
-            src={getOptimizedUrl(
-              firstMedia.type.includes("video")
-                ? ((firstMedia as any).posterUrl || (firstMedia.url.includes('.') ? firstMedia.url.replace(/\.[^/.]+$/, ".jpg") : `${firstMedia.url}.jpg`))
-                : firstMedia.url,
-              "image",
-              600
-            )}
-            alt="" fill className="object-cover" priority={index < 4}
-          />
+          {firstMedia.type.includes("video") && !firstMedia.url.includes("cloudinary.com") && !(firstMedia as any).posterUrl ? (
+            <video
+              src={firstMedia.url}
+              className="w-full h-full object-cover"
+              muted
+              playsInline
+              preload="metadata"
+            />
+          ) : (
+            <Image
+              src={getOptimizedUrl(
+                firstMedia.type.includes("video")
+                  ? ((firstMedia as any).posterUrl || (firstMedia.url.includes('.') ? firstMedia.url.replace(/\.[^/.]+$/, ".jpg") : `${firstMedia.url}.jpg`))
+                  : firstMedia.url,
+                "image",
+                600
+              )}
+              alt="" fill className="object-cover" priority={index < 4}
+            />
+          )}
           <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/40 to-transparent" />
         </div>
       ) : (
@@ -165,6 +176,7 @@ function GifterUploadContent() {
     const hasCentered = useRef(false);
 
     // Form Refs
+    const mediaInputRef = useRef<HTMLInputElement>(null);
     const imageInputRef = useRef<HTMLInputElement>(null);
     const videoInputRef = useRef<HTMLInputElement>(null);
     const audioInputRef = useRef<HTMLInputElement>(null);
@@ -257,40 +269,34 @@ function GifterUploadContent() {
             }));
             setMediaItems(prev => [...prev, ...newItems]);
             newItems.forEach(item => uploadFile(item));
+            e.target.value = "";
         }
     };
 
     const uploadFile = async (item: any) => {
         try {
-            const uploadPromise = (async () => {
-                const signatureData = await getGuestCloudinarySignature(token!);
-                if (!signatureData) throw new Error("Signature failed");
-                const { signature, timestamp, folder, cloudName, apiKey } = signatureData;
-                const formData = new FormData();
-                formData.append("file", item.file);
-                formData.append("api_key", apiKey!);
-                formData.append("timestamp", timestamp.toString());
-                formData.append("signature", signature);
-                formData.append("folder", folder);
-                formData.append("type", "authenticated");
-                const res = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/auto/upload`, { method: "POST", body: formData });
-                if (!res.ok) throw new Error("Upload failed");
-                return res.json();
-            })();
+            const uploadPromise = uploadMedia(item.file, token ? { guestToken: token } : undefined);
             uploadPromisesRef.current.set(item.id, uploadPromise);
             const data = await uploadPromise;
-            completedUploadsRef.current.set(item.id, { 
-                url: data.secure_url, 
-                type: item.file.type.startsWith('audio') ? 'audio' : data.resource_type, 
-                size: data.bytes 
+            completedUploadsRef.current.set(item.id, {
+                url: data.secure_url,
+                type: item.file.type.startsWith('audio') ? 'audio' : data.resource_type,
+                size: data.bytes
             });
             setMediaItems(prev => prev.map(i => i.id === item.id ? { ...i, status: 'completed' } : i));
-        } catch (e) {
+        } catch (err) {
             setMediaItems(prev => prev.map(i => i.id === item.id ? { ...i, status: 'error' } : i));
-            toast.error("File upload failed");
+            const message = err instanceof Error ? err.message : "File upload failed";
+            toast.error(`Failed to upload ${item.file.name}: ${message}`);
         } finally {
             uploadPromisesRef.current.delete(item.id);
         }
+    };
+
+    const removeMediaItem = (id: string) => {
+        setMediaItems(prev => prev.filter(item => item.id !== id));
+        uploadPromisesRef.current.delete(id);
+        completedUploadsRef.current.delete(id);
     };
 
     const handleSubmit = async () => {
@@ -298,12 +304,20 @@ function GifterUploadContent() {
             toast.error("Please fill required fields");
             return;
         }
+        if (mediaItems.some(i => i.status === 'error')) {
+            toast.error("Some files failed to upload. Remove them and try again.");
+            return;
+        }
         setIsUploading(true);
         try {
             const pending = mediaItems.filter(i => i.status === 'uploading');
             await Promise.all(pending.map(i => uploadPromisesRef.current.get(i.id)));
-            
+
             const finalMedia = mediaItems.map(i => completedUploadsRef.current.get(i.id)).filter(Boolean);
+            if (finalMedia.length === 0) {
+                toast.error("Please wait for uploads to finish or add media again.");
+                return;
+            }
             const res = await createGifterFullMemory(token!, {
                 title, description, date: `${date}T${time}:00`, media: finalMedia as any, mood: selectedMood || undefined
             });
@@ -312,8 +326,9 @@ function GifterUploadContent() {
                 toast.success("Memory added to gift!");
                 const updatedMems = await getGifterMemories(token!);
                 if (updatedMems) setMemories(updatedMems);
-                
+
                 setTitle(""); setDescription(""); setMediaItems([]); setSelectedMood(null);
+                completedUploadsRef.current.clear();
                 setViewMode('gallery');
             } else {
                 toast.error(res.error || "Failed to save");
@@ -376,16 +391,64 @@ function GifterUploadContent() {
                                 </div>
                             ) : (
                                 <div className="space-y-6">
-                                    <div onClick={() => imageInputRef.current?.click()} className="border-2 border-dashed border-[#5B2D7D]/20 bg-white/50 rounded-[32px] p-10 flex flex-col items-center justify-center cursor-pointer">
-                                        <Upload className="w-8 h-8 text-[#F37B55] mb-2" />
-                                        <p className="text-[#5B2D7D] font-black text-sm uppercase">Add Media</p>
+                                    <div className="border-2 border-dashed border-[#5B2D7D]/20 bg-white/50 rounded-[32px] p-8 flex flex-col items-center justify-center gap-4">
+                                        <button
+                                            type="button"
+                                            onClick={() => mediaInputRef.current?.click()}
+                                            className="flex flex-col items-center justify-center cursor-pointer"
+                                        >
+                                            <Upload className="w-8 h-8 text-[#F37B55] mb-2" />
+                                            <p className="text-[#5B2D7D] font-black text-sm uppercase">Add Media</p>
+                                            <p className="text-[#A68CAB] text-[10px] mt-1">Photos, videos (up to 250 MB), or audio</p>
+                                        </button>
+                                        <div className="flex justify-center gap-2.5 w-full">
+                                            <button
+                                                type="button"
+                                                onClick={() => imageInputRef.current?.click()}
+                                                className="bg-white/80 px-3.5 py-2 rounded-xl flex items-center gap-1.5 text-[#5B2D7D] text-[11px] font-bold shadow-sm hover:bg-white transition-colors"
+                                            >
+                                                <ImageIcon className="w-4 h-4" /> Photo
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => videoInputRef.current?.click()}
+                                                className="bg-white/80 px-3.5 py-2 rounded-xl flex items-center gap-1.5 text-[#5B2D7D] text-[11px] font-bold shadow-sm hover:bg-white transition-colors"
+                                            >
+                                                <VideoIcon className="w-4 h-4" /> Video
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => audioInputRef.current?.click()}
+                                                className="bg-white/80 px-3.5 py-2 rounded-xl flex items-center gap-1.5 text-[#5B2D7D] text-[11px] font-bold shadow-sm hover:bg-white transition-colors"
+                                            >
+                                                <Mic className="w-4 h-4" /> Audio
+                                            </button>
+                                        </div>
                                     </div>
                                     {mediaItems.length > 0 && (
                                         <div className="grid grid-cols-3 gap-2">
                                             {mediaItems.map(item => (
                                                 <div key={item.id} className="aspect-square rounded-xl bg-gray-100 relative overflow-hidden">
-                                                    {item.status === 'uploading' && <div className="absolute inset-0 bg-black/20 flex items-center justify-center"><RefreshCw className="w-4 h-4 animate-spin text-white" /></div>}
-                                                    <Image src={item.previewUrl} alt="" fill className="object-cover" />
+                                                    {item.file?.type.startsWith("video") ? (
+                                                        <video src={item.previewUrl} className="w-full h-full object-cover" muted playsInline preload="metadata" />
+                                                    ) : item.file?.type.startsWith("audio") ? (
+                                                        <div className="w-full h-full flex flex-col items-center justify-center bg-[#FFF5F0] text-[#5B2D7D] p-2 text-center">
+                                                            <Mic className="w-6 h-6 mb-1" />
+                                                            <span className="text-[10px] font-medium truncate w-full">{item.file.name}</span>
+                                                        </div>
+                                                    ) : (
+                                                        <Image src={item.previewUrl} alt="" fill className="object-cover" />
+                                                    )}
+                                                    {item.status === 'uploading' && <div className="absolute inset-0 bg-black/30 flex items-center justify-center z-10"><RefreshCw className="w-5 h-5 animate-spin text-white" /></div>}
+                                                    {item.status === 'error' && <div className="absolute inset-0 bg-red-500/50 flex items-center justify-center z-10 text-white text-[10px] font-bold uppercase">Failed</div>}
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => removeMediaItem(item.id)}
+                                                        className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-white/90 text-[#5B2D7D] flex items-center justify-center shadow z-20"
+                                                        aria-label={`Remove ${item.file?.name || "media"}`}
+                                                    >
+                                                        <X className="w-3.5 h-3.5" />
+                                                    </button>
                                                 </div>
                                             ))}
                                         </div>
@@ -473,6 +536,7 @@ function GifterUploadContent() {
 
             <MemoryDrawer memory={selectedDrawerData} open={drawerOpen} onOpenChange={setDrawerOpen} people={[]} />
             
+            <input type="file" ref={mediaInputRef} className="hidden" onChange={handleFileChange} multiple accept="image/*,video/*,audio/*" />
             <input type="file" ref={imageInputRef} className="hidden" onChange={handleFileChange} multiple accept="image/*" />
             <input type="file" ref={videoInputRef} className="hidden" onChange={handleFileChange} multiple accept="video/*" />
             <input type="file" ref={audioInputRef} className="hidden" onChange={handleFileChange} multiple accept="audio/*" />
